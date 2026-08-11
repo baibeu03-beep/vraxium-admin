@@ -2,7 +2,11 @@ import { supabaseAdmin } from "@/lib/supabaseAdmin";
 import { getCurrentActivityDateIso } from "@/lib/seasonCalendar";
 import { loadSeasonWeeks } from "@/lib/adminSeasonWeeksData";
 import { resolveUserScope } from "@/lib/userScope";
-import { loadTeamActivityEligibilityBulk, loadEvaluationEligibility } from "@/lib/evaluationEligibility";
+import {
+  loadTeamActivityEligibilityBulk,
+  loadEvaluationEligibility,
+  type EligibilityFlags,
+} from "@/lib/evaluationEligibility";
 import {
   loadWeekOrgResultStates,
   resolveWeekOrgResultState,
@@ -52,6 +56,20 @@ const CREW_POSITION_CODES = new Set<string>([
 ]);
 function crewPositionCodeOrNull(code: string | null): string | null {
   return code && CREW_POSITION_CODES.has(code) ? code : null;
+}
+// ── 이 화면(팀 상세 [A]/[B]) 전용 "파트·클래스 운용 가능" 판정 (2026-08-10 2차 개정) ──
+//   상단 전체 크루/정규·심화, 운용 파트별 인원, [B] 명단(crewRows) 전부 이 판정 하나만 쓴다(아래
+//   operableCrewIds 파생). 전역 집합①(lib/evaluationEligibility.isTeamActive — 시즌휴식·주차휴식·
+//   활동중단 제외, 소속 로스터 후보 필터)은 그대로 둔다. 매트릭스·실무 경험·프로세스 체크·액트 체크·
+//   클럽 요약(listOperatedTeamParts 전체)은 여전히 기존 crew/operatedParts 를 쓰고 이 개정의 영향을
+//   받지 않는다 — 이 화면 전용 값(operableCrew/operableParts)만 새로 추가한다.
+//   ⚠ lib/evaluationEligibility.isEvaluable(집합②)를 블랙박스로 재사용하지 않는다 — isEvaluable 은
+//     시즌휴식·주차휴식·활동중단까지 함께 판정하는데, 여기 넘기는 대상(crewIds)은 이미 loadTeamWeekRosterAt
+//     단계(집합①)에서 그 세 조건이 전부 걸러진 뒤라, 그 값을 그대로 믿는 대신 flags() 원본에서 "엘리트가
+//     아니고 바사노스가 아니다"만 이 화면 전용으로 명시한다 — 팀장·파트장 등 역할은 건드리지 않는다
+//     (엘리트·바사노스가 파트장이어도 그 역할 자체를 지우지 않는다, 그냥 이 화면의 재배정 후보에서만 빠진다).
+function isPartClassOperable(flags: Pick<EligibilityFlags, "elite" | "basanos">): boolean {
+  return !flags.elite && !flags.basanos;
 }
 // uws.status → [B] 주차 결과 표시 라벨(검수 완료 후에만 호출).
 function weekResultLabel(status: string | undefined): string | null {
@@ -104,7 +122,16 @@ export type TeamSelectedWeekSummary = {
     tallying: number;
   };
   // 그 주차 배정 크루 ≥1 파트(‘일반’ 포함). crewCount = distinct userId. 최신 표시순('일반' 우선).
+  //   ⚠ 집합①(팀 소속 유지, 엘리트·바사노스 포함) — listOperatedTeamParts 등 타 화면 공용 SoT라 이
+  //   화면 전용 개정(operableParts)으로도 값을 바꾸지 않는다.
   operatedParts: Array<{ partName: string; crewCount: number }>;
+  // 이 화면(팀 상세 [A]) 전용 상단 집계 — "파트·클래스 운용 가능" 모집단(crew 와 달리 엘리트·바사노스
+  //   제외, 2026-08-10 2차 개정). SummaryCell(전체/정규/심화 크루)이 이 필드를 쓴다. 시즌휴식·주차휴식·
+  //   활동중단은 crew 와 동일하게 이미 로스터 후보 단계에서 빠져 있다(집합① 그대로).
+  operableCrew: { total: number; regular: number; advanced: number };
+  // 이 화면 전용 파트별 인원 — operatedParts 와 달리 엘리트·바사노스 제외. "● 운용 파트 개수 + 파트별
+  //   크루 수" 배지가 이 필드를 쓴다. isPartClassOperable 파생(위 함수) — crewRows 와 동일 모집단.
+  operableParts: Array<{ partName: string; crewCount: number }>;
   // [B] 편집표 행 — "팀 파트 배정 가능" 크루만(crew.total 과 달리 집합②: 시즌휴식·주차휴식·활동중단·
   //   엘리트·바사노스 제외 — 소속은 유지해도 신규 배정 대상은 아니다). 소속 파트(rawPart)·클래스
   //   (positionCode)만 편집 대상, 나머지 조회전용.
@@ -154,12 +181,14 @@ export type CrewRow = {
 
 function emptyBody(): Pick<
   TeamSelectedWeekSummary,
-  "crew" | "growth" | "operatedParts" | "crewRows"
+  "crew" | "growth" | "operatedParts" | "operableCrew" | "operableParts" | "crewRows"
 > {
   return {
     crew: { total: 0, regular: 0, advanced: 0 },
     growth: { success: 0, failure: 0, rest: 0, running: 0, tallying: 0 },
     operatedParts: [],
+    operableCrew: { total: 0, regular: 0, advanced: 0 },
+    operableParts: [],
     crewRows: [],
   };
 }
@@ -591,16 +620,20 @@ export async function getTeamSelectedWeekSummary(opts: {
   if (isCurrentWeek) growth.running = unresolved;
   else growth.tallying = unresolved;
 
-  // 7) 운용 파트(배정 크루 ≥1) — 공용 집계기(파트×주차 존재표와 동일 함수).
+  // 7) 운용 파트(배정 크루 ≥1) — 공용 집계기(파트×주차 존재표와 동일 함수). 집합①(엘리트·바사노스 포함) —
+  //    listOperatedTeamParts(클럽 요약·실무 경험 파트 드롭다운·프로세스 체크·액트 체크)의 공용 SoT라
+  //    이 화면 전용 개정으로 값을 바꾸지 않는다.
   const operatedParts = operatedPartsFromRoster(rosterMembers);
 
-  // 8) [B] 크루 행 — "팀 파트 배정 가능" 크루만(집합②: 시즌휴식·주차휴식·활동중단·엘리트·바사노스 제외).
-  //    ⚠ crew.total/growth/operatedParts(위 5~7단계)는 집합①(팀·파트 활동 가능 — 엘리트·바사노스 유지) 그대로다.
-  //      [B] 편집표는 "이번 주 누구를 어느 파트에 배정할지 고르는 화면"이라 의미가 다르다 — 졸업·엘리트·
-  //      바사노스·활동 중단 크루는 소속은 유지되어도(집합①) **신규 배정 대상은 아니다**(집합②). 두 집합이
-  //      우연히 조건이 같아 lib/evaluationEligibility 를 그대로 재사용한다(중복 구현 금지) — 조건이 갈리면
-  //      그때 이 화면 전용 함수로 분리할 것. 판정 기준 시점은 **선택 주차의 시즌**(현재 시점 소급 없음),
-  //      과거 주차를 조회하면 그 시점엔 활동 중이었던 이력이 그대로 보인다.
+  // 8) 이 화면 전용 "파트·클래스 운용 가능" 모집단 — 상단 전체 크루/정규·심화(operableCrew), 파트별
+  //    인원(operableParts), [B] 명단(crewRows) 전부 이 하나(operableCrewIds)만 파생한다(2026-08-10
+  //    2차 개정). ⚠ crew/growth/operatedParts(위 5~7단계)는 집합①(팀·파트 활동 가능 — 엘리트·바사노스
+  //    유지) 그대로 둔다 — 이 화면 밖(매트릭스·실무 경험·프로세스 체크·액트 체크·클럽 요약)은 전부 그
+  //    필드만 쓰므로 영향이 없다. 이 화면은 "이번 주 누구를 어느 파트에 배정·관리할지 보여주는 화면"이라
+  //    졸업·엘리트·바사노스 크루는 소속은 유지되어도(집합①) 상단/파트별 집계·명단 어디에도 세지 않는다
+  //    (isPartClassOperable, 위에서 정의 — 집합②를 블랙박스로 재사용하지 않고 엘리트·바사노스만 명시).
+  //    판정 기준 시점은 **선택 주차의 시즌**(현재 시점 소급 없음) — 과거 주차를 조회하면 그 시점엔
+  //    아직 엘리트/바사노스가 아니었던 이력이 그대로 포함된다.
   const assignEligibility = crewIds.length
     ? await loadEvaluationEligibility({
         userIds: crewIds,
@@ -609,10 +642,29 @@ export async function getTeamSelectedWeekSummary(opts: {
         today: opts.today,
       })
     : null;
-  const assignableCrewIds = crewIds.filter((uid) => assignEligibility?.isEvaluable(uid) ?? true);
+  const operableCrewIds = assignEligibility
+    ? crewIds.filter((uid) => isPartClassOperable(assignEligibility.flags(uid)))
+    : [];
+  const operableIdSet = new Set(operableCrewIds);
+
+  let operableRegular = 0;
+  let operableAdvanced = 0;
+  for (const uid of operableCrewIds) {
+    const v = effectiveByUser.get(uid);
+    if (v && isAdvancedPosition(v.positionCode)) operableAdvanced++;
+    else operableRegular++;
+  }
+  const operableCrew = {
+    total: operableRegular + operableAdvanced,
+    regular: operableRegular,
+    advanced: operableAdvanced,
+  };
+  const operableParts = operatedPartsFromRoster(
+    rosterMembers.filter((m) => operableIdSet.has(m.userId)),
+  );
 
   //    ⚠ 파트/클래스는 effective(override ?? UPH), 프로필/품계/결과는 기존 SoT. 결과류는 검수 완료 전 null(-).
-  const basics = await getLeaderBasicsBatch(assignableCrewIds);
+  const basics = await getLeaderBasicsBatch(operableCrewIds);
   // 조회 전용 결과류 — 검수 완료 주차만 batch(N+1 없음). 미완료 주차는 호출 자체를 생략 → 전부 null('-').
   //   · 3종(성장 성공·라인 강화율·액트 체크율) = weekly-cards snapshot SoT.
   //   · 품계 = **주차 확정 품계 이력**(user_week_grade_histories) — 현재값(user_grade_stats) fallback 금지.
@@ -620,11 +672,11 @@ export async function getTeamSelectedWeekSummary(opts: {
   const [weekResults, gradeHistory] =
     reviewCompleted && weekStart
       ? await Promise.all([
-          loadWeeklyCrewResults({ userIds: assignableCrewIds, weekStartDate: weekStart }),
-          loadWeekGradeHistory({ userIds: assignableCrewIds, weekStartDate: weekStart }),
+          loadWeeklyCrewResults({ userIds: operableCrewIds, weekStartDate: weekStart }),
+          loadWeekGradeHistory({ userIds: operableCrewIds, weekStartDate: weekStart }),
         ])
       : [new Map<string, WeeklyCrewResult>(), new Map<string, WeekGradeHistoryEntry>()];
-  const crewRows: CrewRow[] = assignableCrewIds
+  const crewRows: CrewRow[] = operableCrewIds
     .map((uid) => {
       const eff = effectiveByUser.get(uid);
       const b = basics.get(uid);
@@ -657,7 +709,7 @@ export async function getTeamSelectedWeekSummary(opts: {
       (a.rawPart ?? "").localeCompare(b.rawPart ?? "") || (a.name ?? "").localeCompare(b.name ?? ""),
     );
 
-  return { selectableWeeks, week, crew, growth, operatedParts, crewRows };
+  return { selectableWeeks, week, crew, growth, operatedParts, operableCrew, operableParts, crewRows };
 }
 
 // ── 주차 기준 <운용> 파트명 목록 (실무 경험 파트 스코프 공용 SoT) ──────────────────

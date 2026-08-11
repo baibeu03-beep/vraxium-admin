@@ -775,9 +775,11 @@ export default function TeamDetail({
                   {/* 크루 수(좌) · 성장 결과(우) — 각 카드 3행. */}
                   <div className="grid gap-4 lg:grid-cols-2">
                     <div className="grid grid-cols-1 gap-4 rounded-md border bg-background p-4 sm:grid-cols-3">
-                      <SummaryCell label="전체 크루" value={weekSummary.crew.total} testAttr="data-selected-week-total-crew-count" />
-                      <SummaryCell label="정규 크루" value={weekSummary.crew.regular} testAttr="data-selected-week-regular-crew-count" />
-                      <SummaryCell label="심화 크루" value={weekSummary.crew.advanced} testAttr="data-selected-week-advanced-crew-count" />
+                      {/* 2026-08-10 2차: 파트·클래스 운용 가능 모집단(operableCrew) — 엘리트·바사노스 제외.
+                          weekSummary.crew(집합①, 타 화면 공용 SoT)는 여기서 더 이상 읽지 않는다. */}
+                      <SummaryCell label="전체 크루" value={weekSummary.operableCrew.total} testAttr="data-selected-week-total-crew-count" />
+                      <SummaryCell label="정규 크루" value={weekSummary.operableCrew.regular} testAttr="data-selected-week-regular-crew-count" />
+                      <SummaryCell label="심화 크루" value={weekSummary.operableCrew.advanced} testAttr="data-selected-week-advanced-crew-count" />
                     </div>
                     <div className="grid grid-cols-1 gap-4 rounded-md border bg-background p-4 sm:grid-cols-3">
                       <SummaryCell label="성장 성공" value={weekSummary.growth.success} testAttr="data-selected-week-growth-success-count" />
@@ -786,19 +788,23 @@ export default function TeamDetail({
                     </div>
                   </div>
 
-                  {/* 운용 파트 개수 + 파트별 크루 수 배지(배정 크루 ≥1, '일반' 포함). */}
+                  {/* 운용 파트 개수 + 파트별 크루 수 배지(배정 크루 ≥1, '일반' 포함).
+                      2026-08-10 2차: operableParts(파트·클래스 운용 가능 모집단) — 엘리트·바사노스 제외.
+                      상단 "파트 수 N | 생성 파트 목록" 배지(selectedWeekOperatedPartNames)는 별개로
+                      weekSummary.operatedParts(집합①)를 그대로 쓴다 — 그건 "이 파트가 카탈로그에서
+                      이번 주 활성인가"이지 인원 집계가 아니라 이번 개정 대상이 아니다. */}
                   <div className="space-y-3">
                     <div className="flex items-center gap-2">
                       <span className="font-semibold">● 운용 파트 개수</span>
                       <strong data-selected-week-operated-part-count className="text-lg text-foreground">
-                        {weekSummary.operatedParts.length}
+                        {weekSummary.operableParts.length}
                       </strong>
                     </div>
-                    {weekSummary.operatedParts.length === 0 ? (
+                    {weekSummary.operableParts.length === 0 ? (
                       <p className="text-sm text-muted-foreground">해당 주차에 운용된 파트가 없습니다.</p>
                     ) : (
                       <div className="flex flex-wrap gap-2" data-selected-week-operated-parts>
-                        {weekSummary.operatedParts.map((p) => (
+                        {weekSummary.operableParts.map((p) => (
                           <span
                             key={p.partName}
                             data-selected-week-operated-part={p.partName}
