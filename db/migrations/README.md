@@ -61,6 +61,7 @@ Supabase SQL Editor에서 **파일명 알파벳 순서대로** 실행한다.
 | 48 | `2026-07-31_process_irregular_acts_hub_line_grade.sql` | 변동 액트(`process_irregular_acts`)에 `hub_grade`(club\|info\|experience\|competency, CHECK) + `line_grade`(항상 'variable_act', CHECK) 컬럼 추가. 기존 행 전부 `hub_grade='club'`·`line_grade='variable_act'` 로 일괄 backfill 후 NOT NULL 적용. 조회 인덱스 `(organization_slug, week_id, scope_mode, hub_grade)` 추가. **nullable 추가 → backfill → NULL 잔여 0 검증(실패 시 전체 ROLLBACK) → NOT NULL/CHECK 순서로 단일 트랜잭션.** 미적용 시에도 코드가 컬럼 존재 여부를 probe 해 select/insert 에서 자동 제외(hub 급 4허브 매칭은 과거처럼 실무 정보 귀속으로 폴백). **적용 완료.** |
 | 49 | `2026-08-03_process_irregular_acts_team_scope.sql` | 변동 액트 `hub_grade='experience'` 전용 `team_id`(uuid, `cluster4_teams` FK) + `team_name`(denorm) + `part_scope`(항상 'team_overall') 컬럼 추가. 조사 시점 유일한 experience 행 1건을 `resolvePositionAtBatch`로 실측 backfill. 조회 인덱스 `(organization_slug, week_id, scope_mode, hub_grade, team_id)` 추가. CHECK는 당시 "experience+팀 전부 NULL"도 유예 허용(과거 미배정 행 대비) — #50 에서 강화됨. **적용 완료.** |
 | 50 | `2026-08-03_process_irregular_acts_team_scope_strict.sql` | #49 의 유예 CHECK 제거 — experience 는 이제 `team_id`/`team_name` NOT NULL + `part_scope='team_overall'` 필수(양쪽 NULL 유예 삭제). 적용 전 위반 행이 있으면 즉시 EXCEPTION 으로 전체 ROLLBACK. **#49 의존.** |
+| 51 | `2026-08-13_rls_security_incident_remediation.sql` | RLS 긴급 보안 사고 대응 — Security Advisor `rls_disabled_in_public` 조사 중 public 스키마 129개 테이블에 anon/authenticated 가 파괴적 권한(INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER)까지 보유하고 있고 그중 122개는 RLS 도 꺼져있음을 실측 확인, 뷰 `crew_list_view` 는 anon key 로 730행(UUID·이름·생년월일·주소·이메일 등) 무필터 노출까지 확인돼 4단계로 긴급 조치. **PHASE 1** 129개 테이블 파괴적 권한 회수(SELECT 제외), **PHASE 2** `admin_users` anon SELECT 차단 + `id=auth.uid()` 본인행 정책, **PHASE 3** 119개 RLS 활성화(정책 없음, service_role 전용) + `activity_types`/`weeks` 공개 SELECT 정책(코드로 브라우저 실사용 확인된 2건뿐), **PHASE 4** `crew_list_view` anon/authenticated 전권 회수(서비스role·postgres·데이터·뷰 정의 불변). **전부 idempotent, 의존 없음, 순서 무관 재실행 가능.** 상세 조사·검증 기록은 `docs/security/2026-08-13-rls-incident-report.md` 참고. **적용 완료(실DB 기준, 이 파일과 100% 일치 확인됨).** |
 
 ## 주의사항
 
@@ -68,7 +69,11 @@ Supabase SQL Editor에서 **파일명 알파벳 순서대로** 실행한다.
 - **Deprecated archive (2026-05-22 cleanup 대기)**: `weekly_reputation_scores`, `season_reputation_scores` — peer-review pivot step1 의 rename archive. row 0, admin code ref 0 확인. cleanup migration #15 가 STEP A pre-flight probe / STEP B rollback DDL 캡처 / STEP C non-cascading DROP 순서로 정리. **prod·staging 모두 STEP A 통과 + Front·User App 레포 string grep 0건 확인 후 적용**.
 - **1·2번 SQL의 user 매칭 컬럼**: 파일 내 `⚠` 라인(`up.user_id::text = lci.legacy_user_id::text`)은 운영 DB의 `user_profiles` 키 컬럼이 `user_id`인지 `id`인지에 맞춰 한 번 조정해야 한다. STEP 0 probe 쿼리 참조.
 - **3번 SQL은 1번에 의존**: `user_resume_card_settings.user_id`가 `user_profiles(user_id)`를 FK로 참조한다.
-- **권한 정책**: 신규 테이블은 모두 `anon`/`authenticated` SELECT만, write는 `service_role`(=`supabaseAdmin`) 경유 admin API에서만. 별도 RLS 정책은 두지 않는다.
+- **권한 정책(2026-08-13 개정 — 이전 "별도 RLS 정책은 두지 않는다" 원칙은 폐기됨, 근거: `docs/security/2026-08-13-rls-incident-report.md`)**:
+  - public 테이블은 기본적으로 RLS를 활성화한다.
+  - 브라우저가 직접 접근해야 하는 테이블에만, 필요한 범위로 좁힌 최소 권한 정책을 둔다.
+  - 서버 `service_role`(=`supabaseAdmin`) 전용 테이블은 RLS는 활성화하되 anon/authenticated 용 정책은 두지 않는다(정책 없음 = 그 두 role은 접근 불가, service_role은 RLS를 항상 우회하므로 서버 API는 영향 없음).
+  - 신규 테이블을 만들 때는 anon/authenticated 권한과 RLS·정책 필요 여부를 반드시 함께 검토한다 — "권한 오류가 난다"는 이유로 RLS를 끄거나 GRANT를 여는 것으로 해결하지 않는다.
 - **신규 환경 부트스트랩**: 1 → 2 → 3 순서로 실행하면 admin app이 기대하는 schema가 그대로 만들어진다.
 - **Cluster4-card base 묶음 (#11~#14)**: `step1 → step2 → step3 → step4` 순서로만 적용 가능 (step3·step4 가 step2 의 `career_projects(id)` FK 를 참조). 파일명 알파벳순 = 의존성 순서로 일치하므로 README 순서 그대로 실행. 적용 전 `weeks`, `user_profiles`, `activity_types` 존재 확인 필요 (FK target).
 - **계정 관리 묶음 (#18~#20)**: `step1 → step2 → step3` 순서로만 적용 가능. step2 는 step1 의 `user_profiles.role` 컬럼에 의존하고, step3 는 step2 가 백필한 user_profiles row 에 의존한다. step2/step3 는 probe 2026-05-22 결과 (admin_users 2 rows + users/user_profiles row 부재 + role 컬럼 부재) 기준으로 운영자 id/email 을 직접 명시했으므로 다른 환경 적용 시 해당 값 검토 필요. step3 직후 운영자 본인이 로그인 스모크 + 권한 설정 페이지 토글 활성 확인 필수.
