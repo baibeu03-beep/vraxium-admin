@@ -1,6 +1,31 @@
 # RLS 후속 작업 백로그 (2026-08-13 사고 대응에서 분리)
 
-전부 미적용 상태. 각 항목은 개별 승인 후 진행한다. 이 문서 자체는 아무것도 변경하지 않는다.
+각 항목은 개별 승인 후 진행한다. 이 문서 자체는 원칙적으로 상태 추적용이며, 실제 조치는 각 항목이
+가리키는 별도 migration/문서에서 이뤄진다. **0번은 2026-08-14에 적용 완료됐고, 나머지는 전부 미적용 상태.**
+
+## 0. set_crew_organization — 발견 및 조치 완료 (2026-08-14)
+- **발견 경위**: 2026-08-13 사고 대응 이후 진행한 Security Advisor Warnings/Info 전수조사 중 별도로 발견된 P0.
+  `public.set_crew_organization(bigint, text)`가 SECURITY DEFINER 함수인데 PUBLIC/anon/authenticated 에
+  EXECUTE 가 열려 있어, 로그인 없이 REST RPC로 `user_profiles.organization_slug` 를 임의로 바꿀 수 있었음.
+- **원인**: 원본 마이그레이션(2026-05-05_organization_aware_crew.sql)의 `REVOKE ... FROM PUBLIC`은 시그니처가
+  `(text, text)`였던 옛 함수 대상이었는데, 이후 함수가 `(bigint, text)` + SECURITY DEFINER 로 재작성되면서
+  원래의 REVOKE 가 지금 함수에는 적용된 적이 없었음(코드-실DB 드리프트). 두 저장소 모두 실사용 0건.
+- **조치**: `db/migrations/2026-08-14_set_crew_organization_execute_lockdown.sql` — 이 함수 하나의 EXECUTE 만
+  PUBLIC/anon/authenticated 에서 회수하고 service_role 유지. 함수 본문·데이터·다른 객체는 불변.
+- **검증**: 적용 후 anon REST RPC 실제 호출 시 `HTTP 401` / `42501 permission denied` 확인, grants 재조회로
+  PUBLIC/anon/authenticated EXECUTE 완전 소멸 확인. 상세: `docs/security/2026-08-14-set-crew-organization-emergency.md`.
+- **상태**: ✅ 완료. 후속 작업 없음(단, admin_crew_list_view/set_crew_organization 자체를 DROP 하는 cleanup
+  migration을 나중에 만들 경우 이 실제 시그니처 `(bigint, text)`를 기준으로 할 것 — `db/migrations/README.md` 참고).
+
+## 0-1. apply_week_open_confirm — EXECUTE 드리프트 (미적용)
+- **발견 경위**: 위와 같은 Advisor 전수조사 중 발견. `public.apply_week_open_confirm(...)`은 원본 마이그레이션
+  (2026-07-21_cluster4_week_opening_config_versions.sql)에서 `REVOKE ALL ... FROM PUBLIC; GRANT ... TO
+  service_role;`로 명시적으로 service_role 전용이었는데, 실DB에는 anon/authenticated EXECUTE가 있음(드리프트).
+- **현재 위험도**: set_crew_organization과 달리 이 함수는 SECURITY **INVOKER**(DEFINER 아님) — 호출자 권한을
+  그대로 쓰므로, 2026-08-13 Stage1(anon/authenticated 쓰기 권한 회수)·Stage2(관련 테이블 RLS)가 이미 적용된
+  지금은 호출해도 첫 테이블 접근에서 permission denied로 실패할 것으로 추정(실제 실행 테스트는 안 함).
+- **다음 행동(제안, 미확정)**: `REVOKE EXECUTE ON FUNCTION public.apply_week_open_confirm(...) FROM PUBLIC,
+  anon, authenticated;` — 별도 승인 필요. set_crew_organization과 별개 트랙으로 유지.
 
 ## 1. admin_crew_list_view 과거 불일치
 - 현재 상태: 카탈로그(anon/authenticated 권한 없음) + 실HTTP(`401`) 둘 다 안전 확인됨.
@@ -39,4 +64,11 @@
   - CI 정적 검사 스크립트 초안(`verify-migrations-rls-safety.mjs`) — PR에서 변경된 마이그레이션 파일만 검사, DB 접속 불필요
   - CI 실DB 감사 스크립트 초안(`verify-rls-live-audit.mjs`) — **신규 GitHub Secret 필요, 별도 결정 필요**(이 저장소의 "자동 실행 도구를 두지 않는다" 원칙의 예외가 됨)
   - `CLAUDE.md`/`db/migrations/README.md` 원칙 문구 제안
+- **범위 확장(2026-08-14 추가, 미적용)**: Advisor Warnings 전수조사에서 `function_search_path_mutable` 46개 중
+  대다수가 "명시적 REVOKE를 한 적이 없어 Postgres 기본값(신규 함수 생성 시 PUBLIC에 자동 EXECUTE 부여)이 그대로
+  살아있는" 케이스로 확인됨. 지금까지의 재발방지 항목은 **테이블**의 default privileges만 다뤘는데,
+  **함수의 default EXECUTE 권한도 같은 재발방지 점검·템플릿 범위에 포함**시켜야 한다는 근거가 이번에 추가됨
+  (set_crew_organization/apply_week_open_confirm 드리프트 두 건 모두 "명시적으로 잠갔던 게 이후 재작성되며
+  풀린" 패턴이라, 신규/재작성 함수마다 EXECUTE 권한을 명시적으로 재검토하는 절차가 필요해 보임). 아직 조사만
+  됐고 템플릿·CI 스크립트 반영은 안 함.
 - 결정 필요 3가지: (1) 실DB 야간 CI를 둘지 (2) 둔다면 service_role 대신 읽기 전용 별도 role을 새로 만들지 (3) 허용목록 관리 방식.
