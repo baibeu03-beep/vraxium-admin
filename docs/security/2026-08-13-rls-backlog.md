@@ -1,7 +1,7 @@
 # RLS 후속 작업 백로그 (2026-08-13 사고 대응에서 분리)
 
 각 항목은 개별 승인 후 진행한다. 이 문서 자체는 원칙적으로 상태 추적용이며, 실제 조치는 각 항목이
-가리키는 별도 migration/문서에서 이뤄진다. **0번·0-1번은 2026-08-14에 적용 완료됐고, 나머지는 전부 미적용 상태.**
+가리키는 별도 migration/문서에서 이뤄진다. **0번·0-1번·4번은 2026-08-14에 적용 완료됐고, 나머지는 전부 미적용 상태.**
 
 ## 0. set_crew_organization — 발견 및 조치 완료 (2026-08-14)
 - **발견 경위**: 2026-08-13 사고 대응 이후 진행한 Security Advisor Warnings/Info 전수조사 중 별도로 발견된 P0.
@@ -64,11 +64,25 @@
 - 분석 요지: service_role은 BYPASSRLS라 invoker/definer 설정과 무관하게 항상 전체 접근 가능 — 전환해도 기존 service_role 경로는 안 깨짐. 다만 뷰마다 실제 안전한지는 개별 확인 필요(이번엔 crew_list_view만 조사, 나머지 뷰 전수조사 안 함).
 - 다음 행동(제안): Security Advisor의 `security_definer_view` 경고 목록 전수 확보 후 뷰별 개별 판단.
 
-## 4. SELECT GRANT만 남고 정책 없는 5개 테이블
+## 4. SELECT GRANT만 남고 정책 없는 5개 테이블 (2026-08-14 조치 완료)
 - 대상: `auth_accounts`, `cluster4_line_point_configs`, `cluster4_roster_card_stats`, `process_point_awards`, `week_confirmations`
-- 현재 상태: RLS 켜져 있고 정책 0개라 anon/authenticated로 조회해도 빈 배열만 반환(실측 확인, 데이터 노출 없음).
-- 이슈: 나중에 실수로 permissive 정책이 붙으면 그 즉시 열리는 잠재 위험.
-- 제안(미확정): `REVOKE SELECT ... FROM anon, authenticated;` 5줄로 정리, 데이터 노출 없는 상태에서의 정리라 시급성 낮음.
+- **조사(2026-08-14)**: 두 저장소 코드 전수 확인 — 5개 전부 소비처가 `supabaseAdmin`/`createAdminClient()`
+  (service_role)뿐이고 브라우저 직접 접근 코드 0건. 추적된 migration 어디에도 이 5개 테이블에 대한 명시적
+  `GRANT SELECT TO anon, authenticated`가 없음(전부 `CREATE TABLE`+`ENABLE RLS`만 존재,
+  `week_confirmations`는 CREATE TABLE 자체가 이 저장소 migration 이력에 없음).
+  **왜 이 권한이 부여돼 있었는지는 아직 확정되지 않았다** — "신규 테이블 생성 시 default privileges로
+  자동 부여됐을 것"이라는 가설만 세워둔 상태이며, `pg_default_acl`과 테이블 생성 owner를 별도로 확인하기
+  전까지는 확정 원인으로 쓰지 않는다(계속 6번 항목에서 조사).
+- **조치**: `db/migrations/2026-08-14_stray_select_grant_5tables_revoke.sql` — 5개 테이블 각각 PUBLIC/
+  anon/authenticated의 SELECT만 회수, RLS·정책·데이터·service_role/postgres 권한은 전혀 변경하지 않음.
+  테이블별 RLS 활성화·정책 0개·service_role 권한 보유 사전확인 가드 포함, 단일 트랜잭션, idempotent.
+  2026-08-14 운영 DB 적용 완료.
+- **검증**: 적용 전 anon REST 실측 `200`+빈 배열(RLS가 이미 전량 차단, 데이터 노출 없었음) → 적용 후
+  5개 전부 `HTTP 401`/`42501 permission denied`로 전환 확인. grants 재조회로 anon/authenticated SELECT
+  완전 소멸 + service_role/postgres·RLS·정책 개수 불변 확인. 일반/mode=test/actAsTestUserId weekly-cards
+  DTO 297개 키 완전 동일(바이트 단위) 재검증, demoUserId·공개 이력서·weekly-league 전부 `HTTP 200`,
+  관련 `app`/`lib`/`components` 코드 diff 0건. 상세: `docs/security/2026-08-14-stray-select-grant-5tables.md`.
+- **상태**: ✅ 완료.
 
 ## 5. UWP 포인트복구 임시/백업 테이블 9개
 - 대상: `uwp_point_recovery_backup_20260726`(+6개 변형), `uwp_recovery_chunk_manifest_20260726`, `uwp_recovery_staging_20260726`
