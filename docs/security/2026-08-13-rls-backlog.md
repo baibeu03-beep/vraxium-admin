@@ -1,7 +1,7 @@
 # RLS 후속 작업 백로그 (2026-08-13 사고 대응에서 분리)
 
 각 항목은 개별 승인 후 진행한다. 이 문서 자체는 원칙적으로 상태 추적용이며, 실제 조치는 각 항목이
-가리키는 별도 migration/문서에서 이뤄진다. **0번은 2026-08-14에 적용 완료됐고, 나머지는 전부 미적용 상태.**
+가리키는 별도 migration/문서에서 이뤄진다. **0번·0-1번은 2026-08-14에 적용 완료됐고, 나머지는 전부 미적용 상태.**
 
 ## 0. set_crew_organization — 발견 및 조치 완료 (2026-08-14)
 - **발견 경위**: 2026-08-13 사고 대응 이후 진행한 Security Advisor Warnings/Info 전수조사 중 별도로 발견된 P0.
@@ -17,15 +17,37 @@
 - **상태**: ✅ 완료. 후속 작업 없음(단, admin_crew_list_view/set_crew_organization 자체를 DROP 하는 cleanup
   migration을 나중에 만들 경우 이 실제 시그니처 `(bigint, text)`를 기준으로 할 것 — `db/migrations/README.md` 참고).
 
-## 0-1. apply_week_open_confirm — EXECUTE 드리프트 (미적용)
+## 0-1. apply_week_open_confirm — EXECUTE 드리프트 (2026-08-14 조치 완료)
 - **발견 경위**: 위와 같은 Advisor 전수조사 중 발견. `public.apply_week_open_confirm(...)`은 원본 마이그레이션
   (2026-07-21_cluster4_week_opening_config_versions.sql)에서 `REVOKE ALL ... FROM PUBLIC; GRANT ... TO
   service_role;`로 명시적으로 service_role 전용이었는데, 실DB에는 anon/authenticated EXECUTE가 있음(드리프트).
+- **실사용처(2026-08-14 재확인)**: `lib/adminTeamPartsInfoWeekDetailData.ts:542`의 `supabaseAdmin.rpc(...)`
+  한 곳뿐(service_role 경유, 주차 개설 확정 API). 크루 앱 호출 0건.
 - **현재 위험도**: set_crew_organization과 달리 이 함수는 SECURITY **INVOKER**(DEFINER 아님) — 호출자 권한을
   그대로 쓰므로, 2026-08-13 Stage1(anon/authenticated 쓰기 권한 회수)·Stage2(관련 테이블 RLS)가 이미 적용된
-  지금은 호출해도 첫 테이블 접근에서 permission denied로 실패할 것으로 추정(실제 실행 테스트는 안 함).
-- **다음 행동(제안, 미확정)**: `REVOKE EXECUTE ON FUNCTION public.apply_week_open_confirm(...) FROM PUBLIC,
-  anon, authenticated;` — 별도 승인 필요. set_crew_organization과 별개 트랙으로 유지.
+  지금은 호출해도 첫 테이블 접근(`cluster4_week_opening_config_versions` SELECT)에서 anon/authenticated
+  권한이 0이라 즉시 permission denied로 실패할 것으로 추정(실제 실행 테스트는 안 함).
+- **같은 조사에서 함께 발견된 사실(조치 대상 아님, 기록만)**: 같은 원본 마이그레이션의 19-20행·50행은
+  `cluster4_week_opening_config_versions`에 `GRANT SELECT ... TO anon, authenticated`를 의도적으로 넣었고,
+  *"RLS를 켜면 service_role(supabaseAdmin) 쓰기가 막힌다"*는 주석이 있었다 — 이건 **2026-08-13 사고 대응
+  보고서(`docs/security/2026-08-13-rls-incident-report.md` 1절)가 이미 "기술적으로 틀린 전제"로 지목한 것과
+  같은 종류의 오해다(service_role은 RLS를 항상 우회하므로 실제로는 안 막힘). 8/13 Stage2가 이 테이블을
+  포함한 119개 테이블에 RLS를 켜고 이 SELECT도 회수했는데, 두 저장소 코드를 전수 확인한 결과 이 두 테이블을
+  anon/authenticated로 직접 읽는 곳은 없어(전부 `supabaseAdmin`/`createAdminClient()` 경유) **실제 기능
+  회귀는 없음**을 확인. `cluster4_week_opening_config_versions`/`cluster4_week_opening_configs` 두 테이블은
+  **현재 상태(RLS on, anon/authenticated 권한 0) 그대로 유지**하기로 함 — 별도 승인 없이는 SELECT를
+  다시 열지 않는다.
+- **조치**: `db/migrations/2026-08-14_apply_week_open_confirm_execute_lockdown.sql` —
+  `REVOKE EXECUTE ON FUNCTION public.apply_week_open_confirm(...) FROM PUBLIC, anon, authenticated;` +
+  `GRANT ... TO service_role;`, 시그니처/SECURITY DEFINER/owner 사전확인 가드 포함. 2026-08-14 운영 DB 적용 완료.
+- **검증**: 적용 후 grants 재조회로 PUBLIC/anon/authenticated EXECUTE 완전 소멸 + service_role/postgres 유지
+  확인, anon REST RPC 실제 호출 시 `HTTP 401`/`42501 permission denied` 확인(함수 진입 전 차단). 관리자 주차
+  개설 확정 API는 실제 데이터 변경 위험이 있어 POST 호출·service_role 직접 실행 없이 카탈로그/
+  `has_function_privilege` 로만 service_role 권한 유지를 확인. 일반/mode=test/actAsTestUserId weekly-cards
+  DTO 297개 키 완전 동일(바이트 단위), demoUserId·공개 이력서·weekly-league 전부 `HTTP 200`. 상세:
+  `docs/security/2026-08-14-apply-week-open-confirm-emergency.md`.
+- **상태**: ✅ 완료. `cluster4_week_opening_config_versions`/`cluster4_week_opening_configs` 두 테이블은
+  이번 조치에서 손대지 않고 8/13 Stage2 상태(RLS on, anon/authenticated 권한 0) 그대로 유지.
 
 ## 1. admin_crew_list_view 과거 불일치
 - 현재 상태: 카탈로그(anon/authenticated 권한 없음) + 실HTTP(`401`) 둘 다 안전 확인됨.
