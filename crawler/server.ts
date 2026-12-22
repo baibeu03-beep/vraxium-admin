@@ -32,16 +32,18 @@ const PORT = Number(process.env.CAFE_CRAWLER_PORT ?? 8787);
 const SECRET = process.env.CAFE_CRAWLER_SECRET?.trim() ?? "";
 const MAX_BODY = 8 * 1024;
 
+// 수집 실패에는 502/504 를 쓰지 않는다. Cloudflare 터널이 그 응답 본문을 자기 오류 페이지로 바꿔
+// 호출하는 쪽(관리자 화면)이 실패 사유(error·message)를 받지 못한다. 그래서 422 로 돌려준다.
 const ERROR_STATUS: Record<CafeCommentsErrorCode, number> = {
   invalid_url: 400,
   login_required: 409,
-  article_not_accessible: 502,
-  crawl_failed: 502,
-  // 수집 진단 오류(2026-07-20) — 탐지 실패는 재시도 가능한 서버측 실패(502)로 응답(클라 재수집 유도).
-  comment_container_not_found: 502,
-  empty_state_not_confirmed: 502,
-  layout_mismatch: 502,
-  pagination_incomplete: 502,
+  article_not_accessible: 422,
+  crawl_failed: 422,
+  // 수집 진단 오류(2026-07-20) — 탐지 실패는 재시도 가능한 실패(422)로 응답(클라 재수집 유도).
+  comment_container_not_found: 422,
+  empty_state_not_confirmed: 422,
+  layout_mismatch: 422,
+  pagination_incomplete: 422,
 };
 
 // Bearer 토큰 상수시간 비교(길이 불일치는 즉시 false).
@@ -163,7 +165,7 @@ export function buildServer({
           return send(res, 200, { ok: true, data: result.data });
         }
         state.lastError = result.error;
-        return send(res, ERROR_STATUS[result.error] ?? 502, {
+        return send(res, ERROR_STATUS[result.error] ?? 422, {
           ok: false,
           error: result.error,
           message: result.message,
