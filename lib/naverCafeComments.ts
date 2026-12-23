@@ -75,6 +75,40 @@ const COMMENT_AREA_TIMEOUT_MS = 20_000;
 const COMMENT_ITEM_WAIT_MS = 8_000;
 const MAX_COMMENT_PAGES = 200;
 
+// 브라우저 이름표(User-Agent) — 2026-12-14 경부터 네이버가 UA 에 "HeadlessChrome" 이 있으면
+//   게시글 API(article.cafe.naver.com/gw)를 403 으로 거부한다(본문·댓글 빈 화면 → article_not_accessible).
+//   일반 크롬 UA 로 바꾸면 정상 응답(실측). 크롬 버전이 바뀌면 .env.local 의 CAFE_CRAWLER_USER_AGENT 만 고친다.
+//   (값이 없을 때만 아래 기본값 사용 · 빈 문자열도 "없음"으로 취급)
+const DEFAULT_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
+
+function crawlerUserAgent(): string {
+  return process.env.CAFE_CRAWLER_USER_AGENT?.trim() || DEFAULT_USER_AGENT;
+}
+
+/**
+ * persistent profile 로 브라우저를 띄운다(수집·세션 확인 공용).
+ *   · userAgent: 위 설정값(HeadlessChrome 표시 제거)
+ *   · --disable-blink-features=AutomationControlled: navigator.webdriver(자동 제어 표시) 끔 — 보조 안전장치
+ *   · 기본(headless shell) 기동이 환경에 따라 즉시 종료되는 경우가 있어 full Chromium 채널로 폴백.
+ */
+async function launchProfileContext(
+  extra: { viewport?: { width: number; height: number } } = {},
+): Promise<BrowserContext> {
+  const { chromium } = await import("playwright-core");
+  const opts = {
+    headless: true,
+    userAgent: crawlerUserAgent(),
+    args: ["--disable-blink-features=AutomationControlled"],
+    ...extra,
+  };
+  try {
+    return await chromium.launchPersistentContext(PROFILE_DIR, opts);
+  } catch {
+    return await chromium.launchPersistentContext(PROFILE_DIR, { ...opts, channel: "chromium" });
+  }
+}
+
 /** 동시 수집 방지 — persistent profile은 단일 프로세스만 사용 가능. */
 let crawlChain: Promise<unknown> = Promise.resolve();
 
@@ -416,22 +450,7 @@ function dedupeKey(c: CafeCommentEntry): string {
 async function crawlArticleComments(url: string): Promise<CafeCommentsResult> {
   // playwright-core는 devDependency — 번들 밖 동적 로드 (Next server-external 기본 목록 포함).
   // 브라우저 바이너리는 로컬 ms-playwright 레지스트리 사용 (npx playwright-core install chromium).
-  const { chromium } = await import("playwright-core");
-
-  // 기본(headless shell) 기동이 환경에 따라 즉시 종료되는 경우가 있어 full Chromium 채널로 폴백.
-  let context: BrowserContext;
-  try {
-    context = await chromium.launchPersistentContext(PROFILE_DIR, {
-      headless: true,
-      viewport: { width: 1280, height: 900 },
-    });
-  } catch {
-    context = await chromium.launchPersistentContext(PROFILE_DIR, {
-      headless: true,
-      channel: "chromium",
-      viewport: { width: 1280, height: 900 },
-    });
-  }
+  const context = await launchProfileContext({ viewport: { width: 1280, height: 900 } });
   try {
     const page = context.pages()[0] ?? (await context.newPage());
 
@@ -572,16 +591,7 @@ export async function collectCafeCommentNicknames(rawUrl: string): Promise<CafeC
  */
 export async function checkNaverSession(): Promise<boolean> {
   return runExclusive(async () => {
-    const { chromium } = await import("playwright-core");
-    let context: BrowserContext;
-    try {
-      context = await chromium.launchPersistentContext(PROFILE_DIR, { headless: true });
-    } catch {
-      context = await chromium.launchPersistentContext(PROFILE_DIR, {
-        headless: true,
-        channel: "chromium",
-      });
-    }
+    const context = await launchProfileContext();
     try {
       return await hasNaverSession(context);
     } finally {
